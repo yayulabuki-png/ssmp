@@ -40,3 +40,59 @@ if(PSSM_BUILD_TESTS)
   enable_testing()
   add_test(NAME engine COMMAND pssm_tests --models ${CMAKE_BINARY_DIR}/models)
 endif()
+
+# ---- JUCE Standalone + VST3 (both link the same pssm_core engine) --------------------------------------
+option(PSSM_BUILD_PLUGIN "Build the JUCE Standalone and VST3 targets" OFF)
+if(PSSM_BUILD_PLUGIN)
+  include(FetchContent)
+  FetchContent_Declare(juce
+    GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+    GIT_TAG 8.0.4
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(juce)
+
+  juce_add_plugin(PianoSynth
+    PRODUCT_NAME "PianoSynth"
+    COMPANY_NAME "yayulabuki"
+    PLUGIN_MANUFACTURER_CODE Yylb
+    PLUGIN_CODE Pssm
+    FORMATS Standalone VST3
+    IS_SYNTH TRUE
+    NEEDS_MIDI_INPUT TRUE
+    NEEDS_MIDI_OUTPUT FALSE
+    VST3_CATEGORIES Instrument Synth
+    COPY_PLUGIN_AFTER_BUILD FALSE
+    BUNDLE_ID com.yayulabuki.pianosynth)
+
+  target_sources(PianoSynth PRIVATE
+    src/plugin/PluginProcessor.cpp
+    src/plugin/PluginEditor.cpp)
+  target_include_directories(PianoSynth PRIVATE src/core src/plugin)
+  target_compile_definitions(PianoSynth PUBLIC
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_VST3_CAN_REPLACE_VST2=0
+    JUCE_DISPLAY_SPLASH_SCREEN=0
+    JUCE_REPORT_APP_USAGE=0)
+  target_link_libraries(PianoSynth PRIVATE
+    pssm_core
+    juce::juce_audio_utils
+    juce::juce_audio_devices
+    juce::juce_audio_processors
+    juce::juce_gui_extra
+    PUBLIC
+    juce::juce_recommended_config_flags
+    juce::juce_recommended_warning_flags)
+
+  # Headless smoke test of the exact same processor code (no GUI shown)
+  juce_add_console_app(PianoSmoke PRODUCT_NAME "PianoSmoke")
+  target_sources(PianoSmoke PRIVATE
+    tests/plugin_smoke.cpp
+    src/plugin/PluginProcessor.cpp
+    src/plugin/PluginEditor.cpp)
+  target_include_directories(PianoSmoke PRIVATE src/core src/plugin)
+  target_compile_definitions(PianoSmoke PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
+  target_link_libraries(PianoSmoke PRIVATE
+    pssm_core juce::juce_audio_utils juce::juce_audio_processors juce::juce_gui_extra
+    PUBLIC juce::juce_recommended_config_flags)
+endif()

@@ -104,3 +104,95 @@ jobs:
             build/golden/golden_summary.json
             weights_sha256.txt
           if-no-files-found: warn
+
+  plugin:
+    name: Standalone + VST3 (Windows x64, JUCE)
+    runs-on: windows-2022   # GitHub-hosted runner only
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch upstream Piano-SSM (pinned)
+        shell: bash
+        run: |
+          mkdir -p upstream
+          git clone https://github.com/domdal/piano-ssm upstream/piano-ssm
+          git -C upstream/piano-ssm checkout "$PIANO_SSM_COMMIT"
+
+      - name: Verify weights (real files, SHA-256)
+        run: python tools/verify_weights.py upstream/piano-ssm/pretrained_models --write weights_sha256.txt
+
+      - name: Convert weights
+        run: |
+          python -m pip install numpy==2.0.2
+          python tools/convert_models.py --pretrained upstream/piano-ssm/pretrained_models --out build/models
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (JUCE 8.0.4, VS 2022, x64)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DPSSM_BUILD_PLUGIN=ON -DPSSM_BUILD_TESTS=OFF
+
+      - name: Build Standalone, VST3 and headless smoke test
+        run: cmake --build build --config Release --parallel --target PianoSynth_Standalone PianoSynth_VST3 PianoSmoke
+
+      - name: Place models next to the binaries (relative layout)
+        shell: pwsh
+        run: |
+          $art = "build/PianoSynth_artefacts/Release"
+          New-Item -ItemType Directory -Force "$art/Standalone/models" | Out-Null
+          Copy-Item build/models/*.ssmw "$art/Standalone/models/"
+          Copy-Item build/models/model_inventory.json "$art/Standalone/models/"
+          New-Item -ItemType Directory -Force "$art/VST3/PianoSynth.vst3/Contents/Resources/models" | Out-Null
+          Copy-Item build/models/*.ssmw "$art/VST3/PianoSynth.vst3/Contents/Resources/models/"
+          Copy-Item build/models/model_inventory.json "$art/VST3/PianoSynth.vst3/Contents/Resources/models/"
+          $smoke = (Get-ChildItem -Recurse build -Filter PianoSmoke.exe | Select-Object -First 1).DirectoryName
+          New-Item -ItemType Directory -Force "$smoke/models" | Out-Null
+          Copy-Item build/models/*.ssmw "$smoke/models/"
+          Get-ChildItem -Recurse $art -Depth 4 | Where-Object { -not $_.PSIsContainer -and $_.Name -notlike '*.ssmw' } | Select-Object -First 40 FullName
+          if (-not (Test-Path "$art/Standalone/PianoSynth.exe")) { throw "Standalone exe missing" }
+          if (-not (Test-Path "$art/VST3/PianoSynth.vst3/Contents/x86_64-win/PianoSynth.vst3")) { throw "VST3 binary missing" }
+
+      - name: Processor smoke test (same code as Standalone and VST3)
+        run: |
+          $exe = (Get-ChildItem -Recurse build -Filter PianoSmoke.exe | Select-Object -First 1).FullName
+          & $exe
+
+      - name: Package, checksums and manifest
+        shell: pwsh
+        run: |
+          $art = "build/PianoSynth_artefacts/Release"
+          $pkg = "PianoSynth-Windows-x64"
+          New-Item -ItemType Directory -Force "$pkg/VST3" | Out-Null
+          Copy-Item -Recurse "$art/Standalone/*" "$pkg/"
+          Copy-Item -Recurse "$art/VST3/PianoSynth.vst3" "$pkg/VST3/"
+          New-Item -ItemType Directory -Force "$pkg/ThirdPartyLicenses" | Out-Null
+          Copy-Item NOTICE.md "$pkg/ThirdPartyLicenses/NOTICE.md"
+          Copy-Item weights_sha256.txt "$pkg/ThirdPartyLicenses/weights_sha256.txt"
+          $models = Get-ChildItem "$pkg/models" -Filter *.ssmw | ForEach-Object { [ordered]@{ file = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower() } }
+          $manifest = [ordered]@{
+            application = "PianoSynth"; version = "0.1.0"; build_number = $env:GITHUB_RUN_NUMBER
+            git_commit = $env:GITHUB_SHA; build_timestamp_utc = (Get-Date).ToUniversalTime().ToString("o")
+            runner = "$env:ImageOS $env:ImageVersion"; compiler = (cl 2>&1 | Select-Object -First 1).ToString()
+            avx2_kernel_flags = "/arch:AVX2 on ssm_kernel_avx2.cpp only; runtime CPUID/XGETBV dispatch"
+            piano_ssm_commit = $env:PIANO_SSM_COMMIT; models = $models
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Out-File "$pkg/BuildManifest.json" -Encoding utf8
+          Compress-Archive -Path "$pkg/*" -DestinationPath "$pkg.zip"
+          (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower() + "  $pkg.zip" | Out-File "$pkg.zip.sha256" -Encoding ascii
+          Get-Content "$pkg.zip.sha256"
+          "{0:N1} MB" -f ((Get-Item "$pkg.zip").Length / 1MB)
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: PianoSynth-Windows-x64
+          path: |
+            PianoSynth-Windows-x64.zip
+            PianoSynth-Windows-x64.zip.sha256
+          if-no-files-found: error
