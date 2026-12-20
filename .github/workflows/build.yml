@@ -1,0 +1,103 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Upstream sources are pinned so every build is reproducible.
+  PIANO_SSM_COMMIT: 68dfff3c31d0bbc298b49a9fbd851be63df98ef4
+  SEDGE_COMMIT: 17ee57444ed1d5ae30d14093d2d6f5eb542f0c02
+
+jobs:
+  engine:
+    name: Engine (Windows x64, MSVC, AVX2/FMA3)
+    runs-on: windows-2022   # GitHub-hosted runner only
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner hardware
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors, MaxClockSpeed | Format-List
+          $m = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB
+          "RAM GB: $([math]::Round($m,1))"
+          "Image: $env:ImageOS / $env:ImageVersion"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch upstream Piano-SSM (pinned, HTTPS, no SSH needed - public repos)
+        shell: bash
+        run: |
+          mkdir -p upstream
+          git clone https://github.com/domdal/piano-ssm upstream/piano-ssm
+          git -C upstream/piano-ssm checkout "$PIANO_SSM_COMMIT"
+          git clone https://github.com/domdal/S-Edge_PianoSSM upstream/piano-ssm/S-Edge_PianoSSM
+          git -C upstream/piano-ssm/S-Edge_PianoSSM checkout "$SEDGE_COMMIT"
+          ls -l upstream/piano-ssm/pretrained_models
+          cat upstream/piano-ssm/.gitattributes 2>/dev/null || echo "no .gitattributes -> weights are plain git files (not LFS)"
+
+      - name: Verify weights (real files, SHA-256)
+        run: |
+          python tools/verify_weights.py upstream/piano-ssm/pretrained_models --write weights_sha256.txt
+
+      - name: Convert weights to native .ssmw
+        run: |
+          python tools/convert_models.py --pretrained upstream/piano-ssm/pretrained_models --out build/models
+
+      - name: Install PyTorch (CPU) for the reference model
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy torch
+
+      - name: Generate golden outputs with the ORIGINAL PyTorch models
+        run: |
+          python tools/reference_gen.py --upstream upstream/piano-ssm --out build/golden
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (CMake, VS 2022, x64)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build (Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Verify AVX2/FMA3 machine code
+        shell: pwsh
+        run: |
+          $avx = Get-ChildItem -Recurse build -Filter ssm_kernel_avx2.obj | Select-Object -First 1
+          $sca = Get-ChildItem -Recurse build -Filter ssm_kernel_scalar.obj | Select-Object -First 1
+          dumpbin /DISASM:NOBYTES $avx.FullName > build/avx2_disasm.txt
+          dumpbin /DISASM:NOBYTES $sca.FullName > build/scalar_disasm.txt
+          $fma  = @(Select-String -Path build/avx2_disasm.txt -Pattern 'vfmadd(132|213|231)ps|vfnmadd(132|213|231)ps').Count
+          $ymm  = @(Select-String -Path build/avx2_disasm.txt -Pattern 'ymm').Count
+          $sYmm = @(Select-String -Path build/scalar_disasm.txt -Pattern 'ymm').Count
+          "AVX2 object: FMA instruction lines=$fma, ymm lines=$ymm"
+          "Scalar object: ymm lines=$sYmm (must be 0: scalar reference never uses AVX)"
+          "{`"avx2_fma_lines`":$fma,`"avx2_ymm_lines`":$ymm,`"scalar_ymm_lines`":$sYmm}" | Out-File build/simd_machine_code.json -Encoding ascii
+          if ($fma -lt 100) { throw "AVX2 kernel does not contain FMA3 instructions" }
+          if ($sYmm -ne 0)  { throw "scalar reference unexpectedly uses 256-bit AVX" }
+
+      - name: Engine tests (models, SIMD vs scalar, PyTorch golden, MIDI, phase, real-time)
+        run: |
+          build\Release\pssm_tests.exe --models build/models --golden build/golden --report build/test_results.json
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-results
+          path: |
+            build/test_results.json
+            build/simd_machine_code.json
+            build/avx2_disasm.txt
+            build/models/model_inventory.json
+            build/golden/golden_summary.json
+            weights_sha256.txt
+          if-no-files-found: warn

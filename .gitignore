@@ -1,0 +1,5 @@
+build/
+upstream/
+*.ssmw
+*.golden.bin
+__pycache__/
