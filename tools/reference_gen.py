@@ -31,6 +31,7 @@ def main():
     ap.add_argument("--frames", type=int, default=800)
     a = ap.parse_args()
     up = os.path.abspath(a.upstream)
+    a.out = os.path.abspath(a.out)  # resolve before chdir
     os.chdir(up)
     sys.path.insert(0, up)
     import types
