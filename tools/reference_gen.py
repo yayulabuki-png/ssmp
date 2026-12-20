@@ -33,7 +33,10 @@ def main():
     up = os.path.abspath(a.upstream)
     os.chdir(up)
     sys.path.insert(0, up)
+    import types
     import torch
+    # upstream src/models/PianoSSM.py imports torchaudio at module level but never uses it for inference
+    sys.modules.setdefault("torchaudio", types.ModuleType("torchaudio"))
     import src.s_edge as s_edge
     import src.models.PianoSSM as M
 
