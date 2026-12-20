@@ -82,7 +82,9 @@ jobs:
           "AVX2 object: FMA instruction lines=$fma, ymm lines=$ymm"
           "Scalar object: ymm lines=$sYmm (must be 0: scalar reference never uses AVX)"
           "{`"avx2_fma_lines`":$fma,`"avx2_ymm_lines`":$ymm,`"scalar_ymm_lines`":$sYmm}" | Out-File build/simd_machine_code.json -Encoding ascii
-          if ($fma -lt 100) { throw "AVX2 kernel does not contain FMA3 instructions" }
+          $fmaPacked = @(Select-String -Path build/avx2_disasm.txt -Pattern 'vfmadd231ps\s+ymm').Count
+          "AVX2 object: packed 256-bit vfmadd231ps lines=$fmaPacked (static count; loops are emitted once)"
+          if ($fma -lt 20 -or $fmaPacked -lt 10) { throw "AVX2 kernel does not contain enough 256-bit FMA3 instructions" }
           if ($sYmm -ne 0)  { throw "scalar reference unexpectedly uses 256-bit AVX" }
 
       - name: Engine tests (models, SIMD vs scalar, PyTorch golden, MIDI, phase, real-time)
