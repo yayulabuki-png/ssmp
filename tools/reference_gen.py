@@ -53,7 +53,7 @@ def main():
         sr = int(m.group(2))
         model = cls(sample_rate=sr, midi_rate=midi_rate[sr], activation=torch.nn.Tanh(),
                     model_base=s_edge, n_instruments=10, step_scale=1.0)
-        model.load_state_dict(torch.load(os.path.join(pdir, fn), weights_only=True))
+        model.load_state_dict(torch.load(os.path.join(pdir, fn), map_location="cpu", weights_only=True))
         model.eval()
         roll = make_roll(a.frames, 4242)
         head = 3
