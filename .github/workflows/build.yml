@@ -48,7 +48,8 @@ jobs:
       - name: Install Python dependencies (numpy for the converter, CPU PyTorch for the reference model)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install numpy scipy torch
+          # versions pinned to the upstream requirements.txt (newer torch dropped torch.jit.script)
+          python -m pip install numpy==2.0.2 scipy==1.15.1 torch==2.5.1
 
       - name: Convert weights to native .ssmw
         run: |
