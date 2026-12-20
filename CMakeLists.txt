@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(PianoSSM VERSION 0.1.0 LANGUAGES CXX)
+if(MSVC)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
