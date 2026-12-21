@@ -157,7 +157,11 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 256; ++i) dLR += std::fabs(buf.getSample(0, i) - buf.getSample(1, i));
     check("hybrid.stereo_differs_with_additive_layer", dLR > 1e-4 && rms(buf, finite) > 1e-4 && finite, juce::String(dLR, 5));
     setParam(p, "add", 0.f); setParam(p, "res", 0.f);
-    run(p, buf, mb, 8);
+    p.requestMidiReset();
+    run(p, buf, mb, 600);  // let additive/resonance tails die out (release 250 ms, resonators)
+    mb.addEvent(juce::MidiMessage::noteOn(1, 40, (juce::uint8)100), 0);
+    mb.addEvent(juce::MidiMessage::noteOn(1, 90, (juce::uint8)100), 0);
+    run(p, buf, mb, 60);
     dLR = 0;
     for (int i = 0; i < 256; ++i) dLR += std::fabs(buf.getSample(0, i) - buf.getSample(1, i));
     check("hybrid.pure_ssm_is_centered", dLR < 1e-6, juce::String(dLR, 8));

@@ -154,7 +154,17 @@ bool PianoProcessor::loadUserPreset(const juce::File& f) {
     if (auto xml = juce::XmlDocument::parse(f)) {
         auto state = juce::ValueTree::fromXml(*xml);
         if (!state.isValid()) return false;
-        apvts.replaceState(state);
+        // apply each stored value through the parameter itself (host notified, audio sees it on the next block)
+        int applied = 0;
+        for (int i = 0; i < state.getNumChildren(); ++i) {
+            const auto c = state.getChild(i);
+            if (!c.hasProperty("id") || !c.hasProperty("value")) continue;
+            if (auto* rp = apvts.getParameter(c["id"].toString())) {
+                rp->setValueNotifyingHost(rp->convertTo0to1((float)(double)c["value"]));
+                ++applied;
+            }
+        }
+        if (applied == 0) return false;
         presetName_ = f.getFileNameWithoutExtension();
         return true;
     }
