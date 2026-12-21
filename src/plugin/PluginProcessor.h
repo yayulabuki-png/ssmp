@@ -36,10 +36,10 @@ public:
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 8.0; }
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return {}; }
+    int getNumPrograms() override { return static_cast<int>(factoryPresets().size()); }
+    int getCurrentProgram() override { return currentProgram_; }
+    void setCurrentProgram(int) override;
+    const juce::String getProgramName(int i) override;
     void changeProgramName(int, const juce::String&) override {}
     void getStateInformation(juce::MemoryBlock&) override;
     void setStateInformation(const void*, int) override;
@@ -65,6 +65,29 @@ public:
     std::atomic<int> engineSampleRate{0};
     std::atomic<bool> usingSimd{false};
     juce::String errorText;               // only touched on the message thread
+
+    // ---- presets ----
+    struct FactoryPreset { const char* name; std::vector<std::pair<const char*, float>> values; };
+    static const std::vector<FactoryPreset>& factoryPresets();
+    juce::File userPresetDirectory() const;
+    bool saveUserPreset(const juce::File& f);
+    bool loadUserPreset(const juce::File& f);
+    juce::String presetName() const { return presetName_; }
+    static constexpr int kEditablePartials = 16;
+
+    // ---- WAV recording (post master volume, 16 or 24 bit PCM) ----
+    // start/stop run on the message thread; the audio thread only pushes samples into a lock-free FIFO that a
+    // background thread drains to disk.
+    bool startRecording(const juce::File& file, int bitsPerSample, juce::String& error);
+    void stopRecording();
+    bool isRecording() const { return activeWriter_.load() != nullptr; }
+    double recordedSeconds() const { return hostRate_ > 0 ? (double)recordedSamples_.load() / hostRate_ : 0.0; }
+    int recordDroppedBlocks() const { return recordDropped_.load(); }
+    juce::File recordingFile() const { return recordFile_; }
+    juce::File defaultRecordingDirectory() const;
+
+    // pedal state for the MIDI tab (any channel)
+    std::atomic<bool> sustainDown{false}, sostenutoDown{false}, softDown{false};
 
     juce::MidiKeyboardState keyboardState;
     juce::AudioProcessorValueTreeState apvts;
@@ -104,7 +127,24 @@ private:
     juce::SmoothedValue<float> masterGain_;
     std::atomic<float>* masterParam_ = nullptr;
     std::atomic<float>* headParam_ = nullptr;
+    pssm::HybridParams hybrid_;
+    struct HybridBinding { std::atomic<float>* src; std::atomic<float>* dst; };
+    std::vector<HybridBinding> hybridBindings_;
+    std::atomic<float>* partialsParam_ = nullptr;
+    void bindHybrid();
+    void syncHybrid();
+    int currentProgram_ = 0;
+    juce::String presetName_ = "Piano-SSM Pure";
+    juce::HeapBlock<float> monoR_;
     float cpuSmoothed_ = 0.f;
+
+    juce::TimeSliceThread writerThread_{"PianoSynth WAV writer"};
+    std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> writer_;
+    std::atomic<juce::AudioFormatWriter::ThreadedWriter*> activeWriter_{nullptr};
+    std::atomic<bool> recBusy_{false};
+    std::atomic<juce::int64> recordedSamples_{0};
+    std::atomic<int> recordDropped_{0};
+    juce::File recordFile_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(PianoProcessor)
 };

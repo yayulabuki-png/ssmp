@@ -1,4 +1,5 @@
 #pragma once
+#include "hybrid.h"
 #include "midi_state.h"
 #include "ssm_net.h"
 
@@ -23,7 +24,11 @@ public:
 
     // Renders numSamples of audio (de-normalised: raw * std + mean). Events must be sorted by sampleOffset.
     // Never allocates, never locks.
-    void process(float* out, int numSamples, const MidiEvent* events, int numEvents);
+    // With outR == nullptr: mono Piano-SSM only (bit-identical to before the hybrid layer existed).
+    // With outR != nullptr and hybrid parameters set: stereo mix of Piano-SSM + additive + resonance layers.
+    void process(float* out, int numSamples, const MidiEvent* events, int numEvents, float* outR = nullptr);
+
+    void setHybridParams(const HybridParams* p);
 
     const MidiState& midi() const { return midi_; }
     const SsmNet& net() const { return net_; }
@@ -34,6 +39,8 @@ public:
 private:
     const Model* model_ = nullptr;
     SsmNet net_;
+    Hybrid hybrid_;
+    const HybridParams* hybridParams_ = nullptr;
     MidiState midi_;
     int head_ = 3;  // MAESTRO 2009 head, the one used by the original demo script
     int framePos_ = 0;  // integer phase accumulator: samples already rendered in the current control frame

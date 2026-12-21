@@ -22,6 +22,7 @@ bool Synth::prepare(const Model* model, Kernel kernel) {
     model_ = model;
     if (!net_.init(model, kernel)) return false;
     if (head_ >= model->nHeads) head_ = model->nHeads - 1;
+    if (hybridParams_) hybrid_.prepare(model->sampleRate, hybridParams_);
     reset();
     return true;
 }
@@ -29,14 +30,21 @@ bool Synth::prepare(const Model* model, Kernel kernel) {
 void Synth::reset() {
     net_.reset();
     midi_.reset();
+    if (hybridParams_) hybrid_.reset();
     framePos_ = 0;
     frames_ = 0;
 }
 
-void Synth::process(float* out, int numSamples, const MidiEvent* events, int numEvents) {
+void Synth::setHybridParams(const HybridParams* p) {
+    hybridParams_ = p;
+    if (p && model_) hybrid_.prepare(model_->sampleRate, p);
+}
+
+void Synth::process(float* out, int numSamples, const MidiEvent* events, int numEvents, float* outR) {
     DenormalGuard guard;
     const int frame = model_->frameSamples;
     const float mean = model_->audioMean, stdv = model_->audioStd;
+    const bool hybridOn = outR != nullptr && hybridParams_ != nullptr;
     int pos = 0, ei = 0;
     while (pos < numSamples) {
         if (framePos_ == 0) {
@@ -47,12 +55,14 @@ void Synth::process(float* out, int numSamples, const MidiEvent* events, int num
             }
             midi_.snapshot(u_);
             net_.beginFrame(u_);
+            if (hybridOn) hybrid_.setKeys(u_);
             ++frames_;
         }
         int chunk = frame - framePos_;
         if (chunk > numSamples - pos) chunk = numSamples - pos;
         net_.run(chunk, head_, raw_);
         for (int i = 0; i < chunk; ++i) out[pos + i] = raw_[i] * stdv + mean;
+        if (hybridOn) hybrid_.render(out + pos, outR + pos, chunk);
         framePos_ += chunk;
         if (framePos_ == frame) framePos_ = 0;
         pos += chunk;

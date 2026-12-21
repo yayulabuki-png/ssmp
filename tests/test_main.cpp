@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "cpu_features.h"
+#include "hybrid.h"
 #include "midi_state.h"
 #include "ssm_net.h"
 #include "synth.h"
@@ -473,6 +474,204 @@ static void testNotSilent(const Model& m, Kernel kind) {
            fmt("rms=%.4g peak=%.4g finite=%d", rms, peak, finite));
 }
 
+
+// ---- hybrid layer ---------------------------------------------------------------------------------
+static double goertzel(const std::vector<float>& x, double f, double sr) {  // Hann-windowed magnitude at f
+    const size_t N = x.size();
+    const double w = 2.0 * 3.14159265358979323846 * f / sr, c = 2.0 * std::cos(w);
+    double s1 = 0, s2 = 0;
+    for (size_t i = 0; i < N; ++i) {
+        const double win = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * double(i) / double(N - 1));
+        const double v = x[i] * win + c * s1 - s2;
+        s2 = s1; s1 = v;
+    }
+    return std::sqrt(s1 * s1 + s2 * s2 - c * s1 * s2);
+}
+static double peakFreq(const std::vector<float>& x, double lo, double hi, double step, double sr) {
+    double best = lo, bm = -1;
+    for (double f = lo; f <= hi; f += step) { const double m = goertzel(x, f, sr); if (m > bm) { bm = m; best = f; } }
+    return best;
+}
+static void hybridAdditiveOnly(HybridParams& hp) {
+    hp.ssmLevel = 0.f; hp.additiveLevel = 1.f; hp.resonanceLevel = 0.f;
+    hp.hammer = 0.f; hp.noise = 0.f; hp.beatingHz = 0.f; hp.partials = 8; hp.inharmonicity = 0.001f;
+    hp.decaySeconds = 30.f; hp.attackMs = 2.f; hp.releaseMs = 100.f; hp.morph = 0.f; hp.width = 0.f;
+}
+static void renderHybrid(Synth& s, std::vector<float>& L, std::vector<float>& R, int n, const std::vector<MidiEvent>& ev) {
+    L.assign(size_t(n), 0.f); R.assign(size_t(n), 0.f);
+    int pos = 0;
+    size_t e = 0;
+    while (pos < n) {
+        const int c = std::min(256, n - pos);
+        const size_t es = e;
+        std::vector<MidiEvent> chunkEv;
+        while (e < ev.size() && ev[e].sampleOffset < pos + c) { MidiEvent m = ev[e]; m.sampleOffset -= pos; chunkEv.push_back(m); ++e; }
+        (void)es;
+        s.process(L.data() + pos, c, chunkEv.data(), static_cast<int>(chunkEv.size()), R.data() + pos);
+        pos += c;
+    }
+}
+static double rmsRange(const std::vector<float>& x, int a, int b) {
+    double sq = 0;
+    for (int i = a; i < b; ++i) sq += double(x[size_t(i)]) * x[size_t(i)];
+    return std::sqrt(sq / std::max(1, b - a));
+}
+
+static void testHybrid(const Model& m, Kernel kind) {
+    const double sr = m.sampleRate;
+    std::vector<float> L, R;
+    // 1. partial frequencies follow f_n = n f0 sqrt(1 + B n^2)
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        renderHybrid(s, L, R, int(2 * sr), {{0, 0x90, 57, 110}});
+        std::vector<float> w(L.begin() + int(0.5 * sr), L.begin() + int(1.5 * sr));
+        bool ok = true;
+        std::string d;
+        for (int n : {1, 3, 6}) {
+            const double expect = n * 220.0 * std::sqrt(1.0 + 0.001 * n * n);
+            const double harmonic = n * 220.0;
+            const double got = peakFreq(w, expect * 0.992, expect * 1.008, 0.1, sr);
+            ok &= std::fabs(got - expect) < 0.5;
+            d += fmt("n=%d expect=%.2f got=%.2f (harmonic would be %.1f) ", n, expect, got, harmonic);
+        }
+        record(std::string("hybrid.inharmonic_partials ") + kernelName(kind), ok, d);
+    }
+    // 2. user partial ratio override
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        hp.ratio[1].store(2.5f);
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        renderHybrid(s, L, R, int(2 * sr), {{0, 0x90, 57, 110}});
+        std::vector<float> w(L.begin() + int(0.5 * sr), L.begin() + int(1.5 * sr));
+        const double at550 = goertzel(w, 550.0, sr), atAuto = goertzel(w, 2 * 220.0 * std::sqrt(1.004), sr);
+        record(std::string("hybrid.partial_ratio_override ") + kernelName(kind), at550 > 20.0 * atAuto, fmt("energy at 2.5*f0=%.3g, at automatic partial 2=%.3g", at550, atAuto));
+    }
+    // 3. release and sustain pedal semantics on the additive layer
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        renderHybrid(s, L, R, int(3 * sr), {{0, 0x90, 60, 100}, {int(1.0 * sr), 0x80, 60, 0}});
+        const double hold = rmsRange(L, int(0.5 * sr), int(1.0 * sr)), after = rmsRange(L, int(2.0 * sr), int(2.5 * sr));
+        const bool relOk = after < hold * 1e-3;
+        Synth s2; s2.prepare(&m, kind); s2.setHybridParams(&hp); s2.reset();
+        renderHybrid(s2, L, R, int(3 * sr), {{0, 0xB0, 64, 127}, {0, 0x90, 60, 100}, {int(1.0 * sr), 0x80, 60, 0}});
+        const double held = rmsRange(L, int(2.0 * sr), int(2.5 * sr));
+        const bool pedalOk = held > hold * 0.3;
+        record(std::string("hybrid.release_and_sustain ") + kernelName(kind), relOk && pedalOk,
+               fmt("hold=%.4g after_release=%.3g (%.1f dB) with_pedal=%.4g", hold, after, 20 * std::log10(std::max(after, 1e-12) / hold), held));
+    }
+    // 4. stereo width
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        hp.width = 1.f;
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        renderHybrid(s, L, R, int(sr), {{0, 0x90, 30, 110}});
+        const double l = rmsRange(L, int(0.3 * sr), int(0.9 * sr)), r = rmsRange(R, int(0.3 * sr), int(0.9 * sr));
+        hp.width = 0.f;
+        Synth s2; s2.prepare(&m, kind); s2.setHybridParams(&hp); s2.reset();
+        renderHybrid(s2, L, R, int(sr), {{0, 0x90, 30, 110}});
+        const double l0 = rmsRange(L, int(0.3 * sr), int(0.9 * sr)), r0 = rmsRange(R, int(0.3 * sr), int(0.9 * sr));
+        record(std::string("hybrid.stereo_width ") + kernelName(kind), r < 0.5 * l && std::fabs(l0 - r0) < 1e-3 * l0, fmt("width=1: L=%.4g R=%.4g; width=0: L=%.4g R=%.4g", l, r, l0, r0));
+    }
+    // 5. no zipper noise when a level jumps
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        hp.ssmLevel = 1.f; hp.additiveLevel = 0.f;
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        renderHybrid(s, L, R, int(0.8 * sr), {{0, 0x90, 60, 100}, {0, 0x90, 64, 100}});
+        double preMax = 0;
+        for (int i = int(0.4 * sr); i < int(0.7 * sr) - 1; ++i) preMax = std::max(preMax, double(std::fabs(L[size_t(i + 1)] - L[size_t(i)])));
+        hp.ssmLevel = 0.f;
+        std::vector<float> L2, R2;
+        renderHybrid(s, L2, R2, int(0.2 * sr), {});
+        double postMax = 0;
+        for (size_t i = 1; i < L2.size(); ++i) postMax = std::max(postMax, double(std::fabs(L2[i] - L2[i - 1])));
+        record(std::string("hybrid.smoothing_no_step ") + kernelName(kind), postMax <= preMax * 1.5 + 1e-4, fmt("max sample step before=%.3g during level jump=%.3g", preMax, postMax));
+    }
+    // 6. extreme settings stay finite and bounded
+    {
+        HybridParams hp;
+        hp.ssmLevel = 1.f; hp.additiveLevel = 1.f; hp.resonanceLevel = 1.f;
+        hp.inharmonicity = 0.05f; hp.partials = 32; hp.decaySeconds = 60.f; hp.attackMs = 0.f; hp.morph = 1.f;
+        hp.beatingHz = 20.f; hp.hammer = 1.f; hp.noise = 1.f; hp.lowRes = 1.f; hp.highRes = 1.f; hp.stringRes = 1.f; hp.width = 1.f;
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        std::vector<MidiEvent> ev;
+        for (int i = 0; i < 30; ++i) ev.push_back({i * 50, 0x90, static_cast<uint8_t>(21 + i * 3), 127});
+        renderHybrid(s, L, R, int(3 * sr), ev);
+        double peak = 0;
+        bool finite = true;
+        for (size_t i = 0; i < L.size(); ++i) { finite &= std::isfinite(L[i]) && std::isfinite(R[i]); peak = std::max(peak, double(std::max(std::fabs(L[i]), std::fabs(R[i])))); }
+        record(std::string("hybrid.extreme_settings_finite ") + kernelName(kind), finite && peak < 50.0, fmt("peak=%.3g finite=%d voices=%d", peak, finite, 0));
+    }
+    // 7. real-time: no allocation, identical output for any buffer size
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        hp.ssmLevel = 1.f; hp.resonanceLevel = 1.f; hp.noise = 0.05f; hp.hammer = 0.3f; hp.beatingHz = 0.6f;
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        std::vector<float> a(512), b(512);
+        MidiEvent ev[3] = {{3, 0x90, 60, 100}, {5, 0x90, 64, 100}, {9, 0xB0, 64, 127}};
+        s.process(a.data(), 512, nullptr, 0, b.data());
+        g_allocs = 0; g_countAllocs = true;
+        for (int i = 0; i < 200; ++i) s.process(a.data(), 128 + (i % 3) * 128, i == 0 ? ev : nullptr, i == 0 ? 3 : 0, b.data());
+        g_countAllocs = false;
+        record(std::string("hybrid.no_allocation ") + kernelName(kind), g_allocs.load() == 0, fmt("operator new calls: %ld", g_allocs.load()));
+
+        const int total = 6000;
+        auto render = [&](int block, std::vector<float>& oL, std::vector<float>& oR) {
+            Synth t; t.prepare(&m, kind); t.setHybridParams(&hp); t.reset();
+            oL.assign(total, 0.f); oR.assign(total, 0.f);
+            int pos = 0;
+            while (pos < total) {
+                const int n = std::min(block, total - pos);
+                std::vector<MidiEvent> e;
+                if (pos <= 50 && 50 < pos + n) e.push_back({50 - pos, 0x90, 60, 100});
+                if (pos <= 2000 && 2000 < pos + n) e.push_back({2000 - pos, 0x90, 67, 90});
+                if (pos <= 3000 && 3000 < pos + n) e.push_back({3000 - pos, 0x80, 60, 0});
+                t.process(oL.data() + pos, n, e.data(), static_cast<int>(e.size()), oR.data() + pos);
+                pos += n;
+            }
+        };
+        std::vector<float> rl, rr;
+        render(total, rl, rr);
+        bool same = true;
+        for (int block : {64, 128, 256, 512, 37, 1, 100}) {
+            std::vector<float> ol, orr;
+            render(block, ol, orr);
+            same &= std::memcmp(ol.data(), rl.data(), sizeof(float) * total) == 0 && std::memcmp(orr.data(), rr.data(), sizeof(float) * total) == 0;
+        }
+        record(std::string("hybrid.phase_continuity ") + kernelName(kind), same, "stereo output bit-identical for buffer sizes 64/128/256/512/37/1/100");
+    }
+    // 8. cost of the full hybrid chain on top of Piano-SSM XL
+    {
+        HybridParams hp; hybridAdditiveOnly(hp);
+        hp.ssmLevel = 1.f; hp.resonanceLevel = 1.f; hp.partials = 24; hp.beatingHz = 0.5f; hp.noise = 0.05f; hp.hammer = 0.3f;
+        const int block = 128;
+        const double deadline = 1000.0 * block / sr;
+        Synth s; s.prepare(&m, kind); s.setHybridParams(&hp); s.reset();
+        std::vector<float> a(block), b(block);
+        std::vector<MidiEvent> ev;
+        for (int i = 0; i < 10; ++i) ev.push_back({0, 0x90, static_cast<uint8_t>(48 + i * 3), 100});
+        s.process(a.data(), block, ev.data(), static_cast<int>(ev.size()), b.data());
+        for (int i = 0; i < 200; ++i) s.process(a.data(), block, nullptr, 0, b.data());
+        const int calls = 4000;
+        std::vector<double> t(calls);
+        for (int i = 0; i < calls; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.process(a.data(), block, nullptr, 0, b.data());
+            t[size_t(i)] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        std::vector<double> sorted = t;
+        std::sort(sorted.begin(), sorted.end());
+        double avg = 0;
+        for (double v : t) avg += v;
+        avg /= calls;
+        const double p99 = sorted[size_t(calls * 0.99)];
+        record(std::string("hybrid.timing ") + kernelName(kind), avg < 0.7 * deadline && p99 < deadline,
+               fmt("buf%d 10 notes x 24 partials x 2 strings + resonance: avg=%.3f p99=%.3f max=%.3f ms deadline=%.3f ms load=%.1f%%", block, avg, p99, sorted.back(), deadline, 100 * avg / deadline));
+    }
+}
+
 int main(int argc, char** argv) {
     std::string modelsDir = "models", goldenDir, report = "test_results.json";
     bool quick = false;
@@ -507,6 +706,7 @@ int main(int argc, char** argv) {
             testNotSilent(xl, best);
             testDenormals(xl, best);
             testTiming(xl, best);
+            testHybrid(xl, best);
             if (!quick) testPhaseContinuity(xl, Kernel::Scalar);
         } else {
             record("models.xl", false, "XL 44.1 kHz model missing");

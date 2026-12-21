@@ -171,6 +171,12 @@ jobs:
           New-Item -ItemType Directory -Force "$pkg/VST3" | Out-Null
           Copy-Item -Recurse "$art/Standalone/*" "$pkg/"
           Copy-Item -Recurse "$art/VST3/PianoSynth.vst3" "$pkg/VST3/"
+          New-Item -ItemType Directory -Force "$pkg/Presets" | Out-Null
+          $smokeExe = (Get-ChildItem -Recurse build -Filter PianoSmoke.exe | Select-Object -First 1).FullName
+          & $smokeExe --export-presets "$pkg/Presets"
+          if ($LASTEXITCODE -ne 0) { throw "preset export failed" }
+          New-Item -ItemType Directory -Force "$pkg/Documentation" | Out-Null
+          Copy-Item docs/USER_GUIDE.md "$pkg/Documentation/USER_GUIDE.md"
           New-Item -ItemType Directory -Force "$pkg/ThirdPartyLicenses" | Out-Null
           Copy-Item NOTICE.md "$pkg/ThirdPartyLicenses/NOTICE.md"
           Copy-Item weights_sha256.txt "$pkg/ThirdPartyLicenses/weights_sha256.txt"

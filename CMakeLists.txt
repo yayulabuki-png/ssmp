@@ -19,6 +19,7 @@ add_library(pssm_core STATIC
   src/core/ssm_kernel_avx2.cpp
   src/core/ssm_net.cpp
   src/core/midi_state.cpp
+  src/core/hybrid.cpp
   src/core/synth.cpp)
 target_include_directories(pssm_core PUBLIC src/core)
 

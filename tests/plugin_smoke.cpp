@@ -31,9 +31,25 @@ static void run(PianoProcessor& p, juce::AudioBuffer<float>& buf, juce::MidiBuff
     }
 }
 
-int main() {
+static void setParam(PianoProcessor& p, const char* id, float v) {
+    auto* par = p.apvts.getParameter(id);
+    par->setValueNotifyingHost(par->convertTo0to1(v));
+}
+static float getParam(PianoProcessor& p, const char* id) { return p.apvts.getRawParameterValue(id)->load(); }
+
+int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI init;
     PianoProcessor p;
+    if (argc >= 3 && juce::String(argv[1]) == "--export-presets") {  // used by CI to ship the factory presets as files
+        const juce::File dir(argv[2]);
+        int n = 0;
+        for (int i = 0; i < p.getNumPrograms(); ++i) {
+            p.setCurrentProgram(i);
+            if (p.saveUserPreset(dir.getChildFile(juce::String(p.getProgramName(i)).replace(" ", "_") + ".pssmpreset"))) ++n;
+        }
+        std::printf("exported %d presets to %s\n", n, dir.getFullPathName().toRawUTF8());
+        return n == p.getNumPrograms() ? 0 : 1;
+    }
     p.setPlayConfigDetails(0, 2, 44100.0, 256);
     p.prepareToPlay(44100.0, 256);
 
@@ -128,6 +144,85 @@ int main() {
     double diff = 0;
     for (int i = 0; i < 256; ++i) diff += std::fabs(a.getSample(0, i) - buf.getSample(0, i));
     check("model.year_head_selectable", diff > 1e-6 && p.status.load() == (int)PianoProcessor::Status::Ready, juce::String(diff, 6));
+
+    // ---- hybrid parameters reach the engine; stereo output
+    setParam(p, "add", 1.0f); setParam(p, "res", 0.6f); setParam(p, "width", 1.0f); setParam(p, "partials", 16.f);
+    setParam(p, "inharm", 0.002f); setParam(p, "ratio3", 2.5f);
+    mb.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+    run(p, buf, mb, 4);
+    mb.addEvent(juce::MidiMessage::noteOn(1, 40, (juce::uint8)100), 0);
+    mb.addEvent(juce::MidiMessage::noteOn(1, 90, (juce::uint8)100), 0);
+    run(p, buf, mb, 120);
+    double dLR = 0;
+    for (int i = 0; i < 256; ++i) dLR += std::fabs(buf.getSample(0, i) - buf.getSample(1, i));
+    check("hybrid.stereo_differs_with_additive_layer", dLR > 1e-4 && rms(buf, finite) > 1e-4 && finite, juce::String(dLR, 5));
+    setParam(p, "add", 0.f); setParam(p, "res", 0.f);
+    run(p, buf, mb, 8);
+    dLR = 0;
+    for (int i = 0; i < 256; ++i) dLR += std::fabs(buf.getSample(0, i) - buf.getSample(1, i));
+    check("hybrid.pure_ssm_is_centered", dLR < 1e-6, juce::String(dLR, 8));
+    p.requestMidiReset();
+    run(p, buf, mb, 2);
+
+    // ---- presets: factory and user files
+    check("preset.factory_count", p.getNumPrograms() >= 5, juce::String(p.getNumPrograms()));
+    p.setCurrentProgram(4);  // Glass Bell Morph
+    check("preset.factory_applies_values", std::fabs(getParam(p, "morph") - 0.8f) < 1e-3f && std::fabs(getParam(p, "add") - 0.9f) < 1e-3f && std::fabs(getParam(p, "ratio3")) < 1e-6f,
+          juce::String(getParam(p, "morph"), 3) + " / " + juce::String(getParam(p, "add"), 3));
+    setParam(p, "bright", 0.91f);
+    setParam(p, "pamp5", 0.33f);
+    const auto tmp = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("pssm_smoke_" + juce::String(juce::Time::currentTimeMillis()));
+    tmp.createDirectory();
+    const auto pf = tmp.getChildFile("RoundTrip.pssmpreset");
+    check("preset.user_save", p.saveUserPreset(pf) && pf.existsAsFile());
+    setParam(p, "bright", 0.1f);
+    setParam(p, "pamp5", 1.0f);
+    check("preset.user_load_restores", p.loadUserPreset(pf) && std::fabs(getParam(p, "bright") - 0.91f) < 1e-3f && std::fabs(getParam(p, "pamp5") - 0.33f) < 1e-3f,
+          juce::String(getParam(p, "bright"), 3));
+    p.setCurrentProgram(1);
+
+    // ---- WAV recording, 16 and 24 bit, content verified against what the processor produced
+    for (int bits : {16, 24}) {
+        const auto wav = tmp.getChildFile("rec" + juce::String(bits) + ".wav");
+        juce::String err;
+        const int blocks = 80;
+        const bool started = p.startRecording(wav, bits, err);
+        juce::AudioBuffer<float> all(2, blocks * 256);
+        mb.addEvent(juce::MidiMessage::noteOn(1, 64, (juce::uint8)110), 0);
+        for (int b = 0; b < blocks; ++b) {
+            p.processBlock(buf, mb);
+            mb.clear();
+            for (int c = 0; c < 2; ++c) all.copyFrom(c, b * 256, buf, c, 0, 256);
+        }
+        const bool wasRec = p.isRecording();
+        p.stopRecording();
+        check(("record.start_" + juce::String(bits) + "bit").toRawUTF8(), started && wasRec && !p.isRecording(), err);
+        juce::WavAudioFormat fmt;
+        std::unique_ptr<juce::AudioFormatReader> rd(fmt.createReaderFor(wav.createInputStream().release(), true));
+        bool ok = rd != nullptr;
+        double maxErr = 0, peak = 0;
+        if (ok) {
+            ok = rd->bitsPerSample == (unsigned)bits && rd->numChannels == 2 && (int)rd->sampleRate == 44100 && rd->lengthInSamples == (juce::int64)blocks * 256;
+            juce::AudioBuffer<float> back(2, (int)rd->lengthInSamples);
+            rd->read(&back, 0, (int)rd->lengthInSamples, 0, true, true);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < back.getNumSamples(); ++i) {
+                    maxErr = juce::jmax(maxErr, (double)std::fabs(back.getSample(c, i) - juce::jlimit(-1.f, 1.f, all.getSample(c, i))));
+                    peak = juce::jmax(peak, (double)std::fabs(back.getSample(c, i)));
+                }
+        }
+        const double tol = bits == 16 ? 1.0 / 32768.0 : 1.0 / 8388608.0 * 2.0;
+        check(("record.wav_" + juce::String(bits) + "bit_valid_and_matches").toRawUTF8(), ok && peak > 1e-3 && maxErr <= tol,
+              "bits=" + juce::String(rd ? (int)rd->bitsPerSample : -1) + " len=" + juce::String(rd ? (juce::int64)rd->lengthInSamples : -1) +
+              " peak=" + juce::String(peak, 4) + " maxErr=" + juce::String(maxErr, 9));
+        p.requestMidiReset();
+        run(p, buf, mb, 2);
+    }
+    {
+        juce::String err;
+        check("record.rejects_bad_bit_depth", !p.startRecording(tmp.getChildFile("bad.wav"), 32, err) && err.isNotEmpty());
+    }
+    tmp.deleteRecursively();
 
     // other host rates with a native model (24 kHz) work, unsupported rates report an error instead of faking audio
     p.prepareToPlay(24000.0, 256);
